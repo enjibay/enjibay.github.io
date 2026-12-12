@@ -6,7 +6,7 @@
 <meta name="referrer" content="strict-origin-when-cross-origin">
 <!-- Set frame-ancestors in the deployment headers for the actual accepted TV parent.
      An opaque local parent cannot authenticate itself as a particular app. -->
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-uy+vEDXyjN9BTa2nWLSeZmgBXoQnz/x8woueJ/Jx1bk=' https://www.youtube.com https://s.ytimg.com; style-src 'sha256-y2/VSCkOC58yBwUaS3tm5qWRjxMZ7G+/3qYEanNXBGs='; frame-src https://www.youtube.com; base-uri 'none'; form-action 'none'; object-src 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-mUNY6DwWiCYcLw2p+95TIT8ztsZs5yIXCu5Y+mHnBGU=' https://www.youtube.com https://s.ytimg.com; style-src 'sha256-y2/VSCkOC58yBwUaS3tm5qWRjxMZ7G+/3qYEanNXBGs='; frame-src https://www.youtube.com; base-uri 'none'; form-action 'none'; object-src 'none'">
 <title>GlassStream YouTube Player Host</title>
 <style>
   html, body, #player { margin: 0; padding: 0; width: 100%; height: 100%; background: #000; overflow: hidden; }
@@ -193,7 +193,10 @@
   }
 
   function connect(event) {
-    if (port || destroyed || event.source !== window.parent || event.origin !== parentOrigin) return;
+    if (port || destroyed || event.source !== window.parent) return;
+    // Packaged Tizen can serialize its referrerless local parent as file:// instead of null.
+    const packagedFile = document.referrer === '' && event.origin === 'file://';
+    if (event.origin !== parentOrigin && !packagedFile) return;
     const msg = event?.data;
     if (!msg || typeof msg !== 'object' || msg.type !== 'glass-yt-connect') return;
     if (msg.videoId !== videoId || typeof msg.token !== 'string' || msg.token.length !== 32 || !TOKEN_HEX.test(msg.token)) return;
