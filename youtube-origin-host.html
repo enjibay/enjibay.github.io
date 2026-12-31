@@ -6,7 +6,7 @@
 <meta name="referrer" content="strict-origin-when-cross-origin">
 <!-- Set frame-ancestors in the deployment headers for the actual accepted TV parent.
      An opaque local parent cannot authenticate itself as a particular app. -->
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-mUNY6DwWiCYcLw2p+95TIT8ztsZs5yIXCu5Y+mHnBGU=' https://www.youtube.com https://s.ytimg.com; style-src 'sha256-y2/VSCkOC58yBwUaS3tm5qWRjxMZ7G+/3qYEanNXBGs='; frame-src https://www.youtube.com; base-uri 'none'; form-action 'none'; object-src 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-IFzvwKkBWZKZWbDdecG1gGMdq7z95ZJoauxknW4iaUY=' https://www.youtube.com https://s.ytimg.com; style-src 'sha256-y2/VSCkOC58yBwUaS3tm5qWRjxMZ7G+/3qYEanNXBGs='; frame-src https://www.youtube.com; base-uri 'none'; form-action 'none'; object-src 'none'">
 <title>GlassStream YouTube Player Host</title>
 <style>
   html, body, #player { margin: 0; padding: 0; width: 100%; height: 100%; background: #000; overflow: hidden; }
@@ -23,9 +23,12 @@
   const TOKEN_HEX = /^[0-9a-f]{32}$/;
   const PLAYER_ERRORS = new Set([2, 5, 100, 101, 150, 153]);
   const YOUTUBE_HOSTS = new Set(['youtube.com', 'www.youtube.com', 'm.youtube.com']);
+  const VIDEO_QUALITIES = new Set(['tiny', 'small', 'medium', 'large', 'hd720', 'hd1080', 'hd1440', 'hd2160', 'highres']);
+  const CAPTION_LANGUAGE = /^[a-z]{2,3}(?:-[a-z0-9]{2,8}){0,3}$/i;
   const maxDuration = 7 * 24 * 60 * 60;
   const params = new URLSearchParams(window.location.search);
   const videoId = params.get('v');
+  const mutedPreview = params.get('preview') === 'muted';
   const validVideoId = value => typeof value === 'string' && value.length === 11 && VIDEO_ID.test(value);
   if (window.parent === window || params.getAll('v').length !== 1 || !validVideoId(videoId)) return;
 
@@ -43,10 +46,16 @@
   let token = null;
   let player = null;
   let tickTimer = null;
+  let playSampleTimer = null;
+  let observedPlaybackTimer = null;
+  let confirmedPlayback = false;
   let launchTimer = null;
   let apiScript = null;
   let destroyed = false;
   let commandWindow = 0, commandCount = 0;
+  let lastControlId = 0;
+  let contentPosition = null;
+  let lastCaptionLanguage = null;
 
   function parseVideoIdFromUrl(url) {
     try {
@@ -64,11 +73,11 @@
     }
   }
 
-  function snapshot() {
+  function snapshot(requireTime = false) {
     if (!player) return {};
     let actualVideoId = null;
     let playerState = -1;
-    let currentTime = 0;
+    let currentTime = requireTime ? NaN : 0;
     let duration = 0;
     let playbackRate = 1;
     let availableRates = [];
@@ -81,14 +90,96 @@
     return {actualVideoId, playerState, currentTime, duration, playbackRate, availableRates};
   }
 
-  function send(type, extra) {
+  function send(type, extra, observed) {
     if (!port || destroyed) return;
-    const info = snapshot();
+    const info = observed || snapshot();
     if (type !== 'error' && info.actualVideoId && info.actualVideoId !== videoId) {
       fail(5);
       return;
     }
+    if (info.actualVideoId === videoId &&
+        (type === 'state' && extra?.playerState === 1 || tickTimer !== null && info.playerState === 1)) {
+      confirmedPlayback = true;
+    }
+    if (type === 'state' || type === 'tick') observeContent(info);
     try { port.postMessage({type, token, videoId, ...info, ...extra}); }
+    catch (_) {}
+  }
+
+  function observeContent(info) {
+    if (mutedPreview || !confirmedPlayback || info.actualVideoId !== videoId || !validObservation(info) ||
+        ![1, 2].includes(info.playerState)) {
+      contentPosition = null;
+      return;
+    }
+    const {currentTime, duration, playerState} = info;
+    const prior = contentPosition;
+    const advance = prior && currentTime > prior.time && currentTime - prior.time <= 2 && duration === prior.duration;
+    // Pausing immediately can be the next sample after the initial playing
+    // event. Its later timestamp also proves the selected picture advanced.
+    const observedAt = advance && prior.state === 1 ? Date.now() : null;
+    const stayedAtPosition = prior && duration === prior.duration && Math.abs(currentTime - prior.time) <= 1;
+    contentPosition = {time: currentTime, duration, state: playerState,
+      provedAt: observedAt ?? (stayedAtPosition ? prior.provedAt : null)};
+  }
+
+  function activeContent(info) {
+    // The public API exposes content state, identity and position, but no ad-state event.
+    // Require recent advancement by the selected video, or its stable paused playhead.
+    const proof = contentPosition;
+    if (mutedPreview || document.hidden || !proof || proof.provedAt === null ||
+        info.actualVideoId !== videoId || !validObservation(info) || ![1, 2].includes(info.playerState) ||
+        proof.duration !== info.duration || info.currentTime <= 0 || Math.abs(proof.time - info.currentTime) > 1) return false;
+    if (info.playerState === 2) return proof.state === 2 || Date.now() - proof.provedAt <= 1250;
+    return Date.now() - proof.provedAt <= 1250;
+  }
+
+  function changeCaptions(enabled) {
+    if (typeof enabled !== 'boolean' || typeof player.getOptions !== 'function' ||
+        typeof player.getOption !== 'function' || typeof player.setOption !== 'function') return false;
+    const options = player.getOptions('captions');
+    if (!Array.isArray(options) || !options.includes('track')) return false;
+    const current = player.getOption('captions', 'track')?.languageCode;
+    if (!enabled) {
+      if (typeof current === 'string' && CAPTION_LANGUAGE.test(current)) lastCaptionLanguage = current;
+      player.setOption('captions', 'track', {});
+      return true;
+    }
+    if (!options.includes('tracklist')) return false;
+    const tracks = player.getOption('captions', 'tracklist');
+    if (!Array.isArray(tracks)) return false;
+    const languages = tracks.slice(0, 512).map(track => track?.languageCode)
+      .filter(code => typeof code === 'string' && CAPTION_LANGUAGE.test(code));
+    const languageCode = languages.find(code => /^en(?:-|$)/i.test(code)) ||
+      languages.find(code => code === lastCaptionLanguage) || languages.find(code => code === current) || languages[0];
+    if (!languageCode) return false;
+    player.setOption('captions', 'track', {languageCode});
+    lastCaptionLanguage = languageCode;
+    return true;
+  }
+
+  function focusOfficialFrame() {
+    if (!document.hasFocus?.()) return false;
+    const frame = player.getIframe?.();
+    if (!frame || frame.ownerDocument !== document || !frame.isConnected || frame.tagName !== 'IFRAME' ||
+        typeof frame.focus !== 'function') return false;
+    const url = new URL(frame.src);
+    if (url.origin !== 'https://www.youtube.com' || url.username || url.password ||
+        url.pathname !== '/embed/' + videoId) return false;
+    frame.focus({preventScroll: true});
+    return document.activeElement === frame;
+  }
+
+  function handleControl(msg, info, now) {
+    if (!Number.isSafeInteger(msg.requestId) || msg.requestId <= lastControlId ||
+        !Number.isSafeInteger(msg.expiresAt) || msg.expiresAt < now || msg.expiresAt - now > 650) return;
+    lastControlId = msg.requestId;
+    let ok = false;
+    if (activeContent(info)) {
+      try { ok = msg.action === 'captions' ? changeCaptions(msg.enabled) : focusOfficialFrame(); }
+      catch (_) {}
+    }
+    try { port.postMessage({type: 'controlResult', token, videoId, requestId: msg.requestId, action: msg.action, ok}); }
     catch (_) {}
   }
 
@@ -101,9 +192,86 @@
     }
   }
 
+  function clearPlaySample() {
+    clearTimeout(playSampleTimer);
+    playSampleTimer = null;
+  }
+
+  function stopObservedPlayback() {
+    clearInterval(observedPlaybackTimer);
+    observedPlaybackTimer = null;
+  }
+
+  function validObservation(info) {
+    return info.actualVideoId === videoId && [0, 1, 2, 3].includes(info.playerState) &&
+      Number.isFinite(info.currentTime) && info.currentTime >= 0 && info.currentTime <= info.duration &&
+      Number.isFinite(info.duration) && info.duration > 0 && info.duration <= maxDuration;
+  }
+
+  function followObservedPlayback(position, seekTarget, seekGeneration) {
+    stopObservedPlayback();
+    let unchanged = 0;
+    const timer = observedPlaybackTimer = setInterval(() => {
+      if (destroyed || observedPlaybackTimer !== timer) return;
+      const info = snapshot(true);
+      if (info.actualVideoId && info.actualVideoId !== videoId) { fail(5); return; }
+      if (!validObservation(info)) { stopObservedPlayback(); return; }
+      if (info.playerState !== 1) {
+        send('tick', {transportProof: true, seekGeneration}, info);
+        stopObservedPlayback();
+        return;
+      }
+      if (seekTarget !== undefined) {
+        // The seek jump establishes a new baseline. It cannot prove playback.
+        if (info.currentTime >= seekTarget && info.currentTime <= seekTarget + 5) {
+          seekTarget = undefined;
+          position = info.currentTime;
+          unchanged = 0;
+        } else if (++unchanged >= 3) stopObservedPlayback();
+        return;
+      }
+      if (info.currentTime <= position) {
+        if (++unchanged >= 3) stopObservedPlayback();
+        return;
+      }
+      unchanged = 0;
+      position = info.currentTime;
+      send('tick', {transportProof: true, seekGeneration}, info);
+    }, 1000);
+  }
+
+  function sampleAfterTransport(info, {replay = false, early = replay, first, pause = false} = {}) {
+    const timer = playSampleTimer = setTimeout(() => {
+      if (destroyed || playSampleTimer !== timer || tickTimer !== null) return;
+      playSampleTimer = null;
+      const sample = snapshot(true);
+      if (sample.actualVideoId && sample.actualVideoId !== videoId) { fail(5); return; }
+      const valid = validObservation(sample);
+      if (early) {
+        if (valid && sample.playerState === 1) send('tick', undefined, sample);
+        sampleAfterTransport(info, {replay, early: false, first: valid && sample.playerState === 1 ? sample.currentTime : undefined});
+        return;
+      }
+      if (!valid) return;
+      const position = sample.currentTime;
+      const advancing = replay
+        ? Number.isFinite(first) && first >= 0 && first <= 5 && first + 0.5 < info.currentTime &&
+          position > first + 0.5 && position <= 9 && position < info.currentTime
+        : Number.isFinite(info.currentTime) && info.currentTime >= 0 && position > info.currentTime + 0.5;
+      if (sample.playerState === 1) {
+        send('tick', advancing ? {transportProof: true} : undefined, sample);
+        if (advancing && !destroyed) followObservedPlayback(position);
+      } else if (pause) {
+        send('tick', {transportProof: true}, sample);
+      }
+    }, replay ? 750 : 1500);
+  }
+
   function teardown() {
     if (destroyed) return;
     destroyed = true;
+    clearPlaySample();
+    stopObservedPlayback();
     clearInterval(tickTimer);
     tickTimer = null;
     clearTimeout(launchTimer);
@@ -130,26 +298,57 @@
     const msg = event?.data;
     if (!msg || typeof msg !== 'object' || msg.token !== token || msg.type !== 'cmd') return;
     if (msg.action === 'destroy') { teardown(); return; }
+    if (msg.action === 'cancelControl') {
+      if (Number.isSafeInteger(msg.requestId) && msg.requestId > lastControlId) lastControlId = msg.requestId;
+      return;
+    }
     if (!player || destroyed) return;
     const now = Date.now();
     if (now - commandWindow >= 1000) { commandWindow = now; commandCount = 0; }
     if (++commandCount > 24) return;
     try {
-      const info = snapshot();
+      const info = snapshot(true);
       if (info.actualVideoId && info.actualVideoId !== videoId) { fail(5); return; }
       switch (msg.action) {
-        case 'play': player.playVideo(); break;
-        case 'pause': player.pauseVideo(); break;
+        case 'captions':
+        case 'focusSettings':
+          handleControl(msg, info, now);
+          break;
+        case 'play':
+          clearPlaySample();
+          stopObservedPlayback();
+          // An explicit resume can be delivered even if its state callback
+          // never arrives. Observe once, or twice to verify an Ended replay.
+          if (confirmedPlayback && info.actualVideoId === videoId && tickTimer === null) sampleAfterTransport(info, {replay: info.playerState === 0});
+          try { player.playVideo(); } catch (_) { clearPlaySample(); }
+          break;
+        case 'pause': {
+          clearPlaySample();
+          const wasObserved = observedPlaybackTimer !== null;
+          stopObservedPlayback();
+          if (wasObserved && confirmedPlayback && info.actualVideoId === videoId && tickTimer === null) {
+            sampleAfterTransport(info, {pause: true});
+          }
+          try { player.pauseVideo(); } catch (_) { clearPlaySample(); }
+          break;
+        }
         case 'seek':
+          contentPosition = null;
           if (info.actualVideoId === videoId && Number.isFinite(info.duration) && info.duration > 0 && info.duration <= maxDuration &&
               Number.isFinite(msg.seconds) && msg.seconds >= 0 && msg.seconds <= info.duration) {
+            clearPlaySample();
+            const continueRecovery = observedPlaybackTimer !== null && Number.isSafeInteger(msg.seekGeneration) &&
+              msg.seekGeneration > 0;
+            stopObservedPlayback();
             player.seekTo(msg.seconds, msg.allowSeekAhead !== false);
             send('tick');
+            if (continueRecovery && !destroyed) followObservedPlayback(undefined, msg.seconds, msg.seekGeneration);
           }
           break;
         case 'rate':
           if (info.actualVideoId === videoId && Number.isFinite(msg.rate) && msg.rate >= 0.25 && msg.rate <= 4 &&
               Array.isArray(info.availableRates) && info.availableRates.includes(msg.rate)) {
+            clearPlaySample();
             player.setPlaybackRate(msg.rate);
           }
           break;
@@ -163,21 +362,38 @@
     try { player = new window.YT.Player('player', {
       videoId,
       playerVars: {
-        autoplay: 1,
+        autoplay: mutedPreview ? 0 : 1,
         playsinline: 1,
         enablejsapi: 1,
         origin: window.location.origin,
       },
       events: {
-        onReady() { clearTimeout(launchTimer); send('ready'); },
+        onReady(e) {
+          clearTimeout(launchTimer);
+          if (mutedPreview) {
+            try {
+              e.target.mute();
+              if (!e.target.isMuted()) { fail(5); return; }
+              e.target.playVideo();
+            } catch (_) { fail(5); return; }
+          }
+          send('ready', {controlVersion: mutedPreview ? 0 : 1});
+        },
         onStateChange(e) {
           if (destroyed) return;
+          clearPlaySample();
+          stopObservedPlayback();
           if (e.data === 1) clearTimeout(launchTimer);
           syncTick(e.data);
           send('state', {playerState: e.data});
         },
         onPlaybackRateChange(e) { send('rate', {playbackRate: e.data}); },
-        onAutoplayBlocked() { clearTimeout(launchTimer); send('autoplayBlocked'); },
+        onPlaybackQualityChange(e) {
+          const info = snapshot(true);
+          if (!mutedPreview && info.actualVideoId === videoId && [1, 2].includes(info.playerState) &&
+              VIDEO_QUALITIES.has(e?.data)) send('quality', {quality: e.data}, info);
+        },
+        onAutoplayBlocked() { contentPosition = null; clearPlaySample(); stopObservedPlayback(); clearTimeout(launchTimer); send('autoplayBlocked'); },
         onError(e) { fail(e?.data); },
       },
     }); } catch (_) { fail(5); }
