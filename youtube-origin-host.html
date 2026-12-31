@@ -6,7 +6,7 @@
 <meta name="referrer" content="strict-origin-when-cross-origin">
 <!-- Set frame-ancestors in the deployment headers for the actual accepted TV parent.
      An opaque local parent cannot authenticate itself as a particular app. -->
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-IFzvwKkBWZKZWbDdecG1gGMdq7z95ZJoauxknW4iaUY=' https://www.youtube.com https://s.ytimg.com; style-src 'sha256-y2/VSCkOC58yBwUaS3tm5qWRjxMZ7G+/3qYEanNXBGs='; frame-src https://www.youtube.com; base-uri 'none'; form-action 'none'; object-src 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-zAl8nH1iBqxzvMsLNdVQkCkVs8SUyg07LW2eysCA978=' https://www.youtube.com https://s.ytimg.com; style-src 'sha256-y2/VSCkOC58yBwUaS3tm5qWRjxMZ7G+/3qYEanNXBGs='; frame-src https://www.youtube.com; base-uri 'none'; form-action 'none'; object-src 'none'">
 <title>GlassStream YouTube Player Host</title>
 <style>
   html, body, #player { margin: 0; padding: 0; width: 100%; height: 100%; background: #000; overflow: hidden; }
@@ -56,6 +56,9 @@
   let lastControlId = 0;
   let contentPosition = null;
   let lastCaptionLanguage = null;
+  // YouTube often reports its only resolution while the video is buffering.
+  // Hold it for this video until the parent has received a playable state.
+  let pendingQuality = null;
 
   function parseVideoIdFromUrl(url) {
     try {
@@ -103,7 +106,16 @@
     }
     if (type === 'state' || type === 'tick') observeContent(info);
     try { port.postMessage({type, token, videoId, ...info, ...extra}); }
-    catch (_) {}
+    catch (_) { return; }
+    if (type !== 'state' && type !== 'tick' && type !== 'autoplayBlocked') return;
+    const state = type === 'state' ? extra.playerState : info.playerState;
+    if (type === 'autoplayBlocked' || info.actualVideoId !== videoId || ![1, 2, 3].includes(state)) {
+      pendingQuality = null;
+    } else if (pendingQuality && confirmedPlayback && [1, 2].includes(state) && info.playerState === state) {
+      const quality = pendingQuality;
+      pendingQuality = null;
+      send('quality', {quality}, info);
+    }
   }
 
   function observeContent(info) {
@@ -390,8 +402,16 @@
         onPlaybackRateChange(e) { send('rate', {playbackRate: e.data}); },
         onPlaybackQualityChange(e) {
           const info = snapshot(true);
-          if (!mutedPreview && info.actualVideoId === videoId && [1, 2].includes(info.playerState) &&
-              VIDEO_QUALITIES.has(e?.data)) send('quality', {quality: e.data}, info);
+          if (mutedPreview || info.actualVideoId !== videoId || ![1, 2, 3].includes(info.playerState)) {
+            pendingQuality = null;
+            return;
+          }
+          if (!VIDEO_QUALITIES.has(e?.data)) return;
+          if (info.playerState === 3 || !confirmedPlayback) pendingQuality = e.data;
+          else {
+            pendingQuality = null;
+            send('quality', {quality: e.data}, info);
+          }
         },
         onAutoplayBlocked() { contentPosition = null; clearPlaySample(); stopObservedPlayback(); clearTimeout(launchTimer); send('autoplayBlocked'); },
         onError(e) { fail(e?.data); },
